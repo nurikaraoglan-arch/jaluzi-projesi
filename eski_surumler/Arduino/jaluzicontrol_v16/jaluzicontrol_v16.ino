@@ -1,0 +1,380 @@
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <Servo.h>
+#include <EEPROM.h>
+#include <ArduinoOTA.h>
+
+// -----------------------------------
+// WIFI (DEFAULT - fallback)
+// -----------------------------------
+char ssid[32] = "Netmax-Karaoglan";
+char password[32] = "584nk773";
+
+// -----------------------------------
+// AP MODE
+// -----------------------------------
+const char* ap_ssid = "JALUZI-SETUP";
+const char* ap_pass = "12345678";
+
+bool apMode = false;
+
+// -----------------------------------
+// PINLER
+// -----------------------------------
+#define SERVO_PIN         14
+#define SERVO_POWER_PIN   16
+#define LIMIT_OPEN        12
+#define LIMIT_CLOSE       13
+
+// -----------------------------------
+// SERVER
+// -----------------------------------
+ESP8266WebServer server(80);
+
+// -----------------------------------
+// SERVO
+// -----------------------------------
+Servo servoMotor;
+
+// -----------------------------------
+// AYARLAR
+// -----------------------------------
+int SERVO_OPEN_CMD  = 80;
+int SERVO_CLOSE_CMD = 95;
+int SERVO_STOP_CMD  = 89;
+
+unsigned long OPEN_TIME  = 6000;
+unsigned long CLOSE_TIME = 6500;
+
+// -----------------------------------
+// EEPROM STRUCT
+// -----------------------------------
+struct Config {
+  char ssid[32];
+  char pass[32];
+
+  int open_cmd;
+  int close_cmd;
+  unsigned long open_time;
+  unsigned long close_time;
+
+  uint32_t crc;
+};
+
+Config config;
+
+// -----------------------------------
+unsigned long lastWifiCheck = 0;
+
+// -----------------------------------
+enum Mode { IDLE, OPENING, CLOSING_MODE, CALIB_OPEN, CALIB_CLOSE };
+Mode mode = IDLE;
+
+unsigned long moveStartTime = 0;
+unsigned long calibOpenStart = 0;
+
+// -----------------------------------
+// CRC
+// -----------------------------------
+uint32_t calcCRC(Config &c)
+{
+  uint32_t sum = 0;
+  for (int i = 0; i < 32; i++) sum += c.ssid[i];
+  for (int i = 0; i < 32; i++) sum += c.pass[i];
+  sum += c.open_cmd;
+  sum += c.close_cmd;
+  sum += (c.open_time >> 8);
+  sum += (c.close_time >> 8);
+  return sum;
+}
+
+// -----------------------------------
+// EEPROM SAVE
+// -----------------------------------
+void saveConfig()
+{
+  strncpy(config.ssid, ssid, 32);
+  strncpy(config.pass, password, 32);
+
+  config.open_cmd = SERVO_OPEN_CMD;
+  config.close_cmd = SERVO_CLOSE_CMD;
+  config.open_time = OPEN_TIME;
+  config.close_time = CLOSE_TIME;
+  config.crc = calcCRC(config);
+
+  EEPROM.put(0, config);
+  EEPROM.commit();
+}
+
+// -----------------------------------
+// EEPROM LOAD
+// -----------------------------------
+void loadConfig()
+{
+  EEPROM.get(0, config);
+
+  if (config.crc != calcCRC(config))
+    return;
+
+  strncpy(ssid, config.ssid, 32);
+  strncpy(password, config.pass, 32);
+
+  SERVO_OPEN_CMD = config.open_cmd;
+  SERVO_CLOSE_CMD = config.close_cmd;
+  OPEN_TIME = config.open_time;
+  CLOSE_TIME = config.close_time;
+}
+
+// -----------------------------------
+// SERVO POWER
+// -----------------------------------
+void servoPowerOn()
+{
+  digitalWrite(SERVO_POWER_PIN, HIGH);
+  delay(80);
+}
+
+void servoPowerOff()
+{
+  digitalWrite(SERVO_POWER_PIN, LOW);
+}
+
+// -----------------------------------
+void stopServo()
+{
+  servoMotor.write(SERVO_STOP_CMD);
+  delay(100);
+
+  servoMotor.detach();
+  servoPowerOff();
+
+  mode = IDLE;
+}
+
+// -----------------------------------
+void startOpen()
+{
+  if (digitalRead(LIMIT_OPEN) == LOW) return;
+
+  servoPowerOn();
+  servoMotor.attach(SERVO_PIN);
+  delay(50);
+
+  servoMotor.write(SERVO_OPEN_CMD);
+
+  mode = OPENING;
+  moveStartTime = millis();
+}
+
+// -----------------------------------
+void startClose()
+{
+  if (digitalRead(LIMIT_CLOSE) == LOW) return;
+
+  servoPowerOn();
+  servoMotor.attach(SERVO_PIN);
+  delay(50);
+
+  servoMotor.write(SERVO_CLOSE_CMD);
+
+  mode = CLOSING_MODE;
+  moveStartTime = millis();
+}
+
+// -----------------------------------
+void startCalibration()
+{
+  servoPowerOn();
+  servoMotor.attach(SERVO_PIN);
+  delay(50);
+
+  calibOpenStart = millis();
+  mode = CALIB_OPEN;
+
+  servoMotor.write(SERVO_OPEN_CMD);
+}
+
+// -----------------------------------
+void controlMovement()
+{
+  if (mode == IDLE) return;
+
+  if (mode == OPENING && digitalRead(LIMIT_OPEN) == LOW)
+    stopServo();
+
+  if (mode == CLOSING_MODE && digitalRead(LIMIT_CLOSE) == LOW)
+    stopServo();
+
+  unsigned long elapsed = millis() - moveStartTime;
+
+  if (mode == OPENING && elapsed >= OPEN_TIME)
+    stopServo();
+
+  if (mode == CLOSING_MODE && elapsed >= CLOSE_TIME)
+    stopServo();
+
+  if (mode == CALIB_OPEN)
+  {
+    if (digitalRead(LIMIT_OPEN) == LOW)
+    {
+      OPEN_TIME = millis() - calibOpenStart;
+      delay(300);
+      calibOpenStart = millis();
+      mode = CALIB_CLOSE;
+      servoMotor.write(SERVO_CLOSE_CMD);
+    }
+  }
+  else if (mode == CALIB_CLOSE)
+  {
+    if (digitalRead(LIMIT_CLOSE) == LOW)
+    {
+      CLOSE_TIME = millis() - calibOpenStart;
+      saveConfig();
+      stopServo();
+    }
+  }
+}
+
+// -----------------------------------
+// CONFIG SAVE (WiFi from APP)
+// -----------------------------------
+void handleConfig()
+{
+  String body = server.arg("plain");
+
+  if (body.indexOf("ssid") > 0)
+    body.toCharArray(ssid, 32);
+
+  if (body.indexOf("pass") > 0)
+    body.toCharArray(password, 32);
+
+  saveConfig();
+
+  server.send(200, "text/plain", "saved rebooting");
+  delay(500);
+  ESP.restart();
+}
+
+// -----------------------------------
+// AP MODE
+// -----------------------------------
+void handleRoot()
+{
+  String html =
+    "<html><body style='font-family:Arial'>"
+    "<h2>WiFi Setup</h2>"
+    "<form action='/save' method='POST'>"
+    "SSID:<br><input name='ssid'><br>"
+    "PASS:<br><input name='pass'><br><br>"
+    "<button>Save</button>"
+    "</form></body></html>";
+
+  server.send(200, "text/html", html);
+}
+
+void handleSave()
+{
+  String s = server.arg("ssid");
+  String p = server.arg("pass");
+
+  s.toCharArray(ssid, 32);
+  p.toCharArray(password, 32);
+
+  saveConfig();
+
+  server.send(200, "text/plain", "saved rebooting...");
+  delay(500);
+  ESP.restart();
+}
+
+// -----------------------------------
+// START AP MODE
+// -----------------------------------
+void startAPMode()
+{
+  WiFi.disconnect();
+  WiFi.mode(WIFI_AP);
+
+  WiFi.softAP(ap_ssid, ap_pass);
+
+  server.reset();  // 🔥 endpoint çakışmasını engeller
+  server.on("/", handleRoot);
+  server.on("/save", HTTP_POST, handleSave);
+
+  server.begin();
+
+  apMode = true;
+}
+
+// -----------------------------------
+// START CLIENT MODE
+// -----------------------------------
+void startClientMode()
+{
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+
+  unsigned long t0 = millis();
+
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000)
+    delay(300);
+
+  if (WiFi.status() != WL_CONNECTED)
+  {
+    startAPMode();
+    return;
+  }
+
+  apMode = false;
+
+  ArduinoOTA.setHostname("jaluzi-esp");
+  ArduinoOTA.begin();
+
+  server.reset();
+  server.on("/config", HTTP_POST, handleConfig);
+  server.begin();
+}
+
+// -----------------------------------
+// SETUP
+// -----------------------------------
+void setup()
+{
+  pinMode(LIMIT_OPEN, INPUT_PULLUP);
+  pinMode(LIMIT_CLOSE, INPUT_PULLUP);
+
+  pinMode(SERVO_POWER_PIN, OUTPUT);
+  servoPowerOff();
+
+  EEPROM.begin(512);
+  loadConfig();
+
+  Serial.begin(115200);
+
+  startClientMode();
+}
+
+// -----------------------------------
+// LOOP
+// -----------------------------------
+void loop()
+{
+  server.handleClient();
+  controlMovement();
+
+  if (!apMode)
+    ArduinoOTA.handle();
+
+  if (!apMode && millis() - lastWifiCheck > 5000)
+  {
+    lastWifiCheck = millis();
+
+    if (WiFi.status() != WL_CONNECTED)
+    {
+      // 🔥 kritik düzeltme: direkt reconnect değil fallback
+      startClientMode();
+    }
+  }
+
+  delay(10);
+}
